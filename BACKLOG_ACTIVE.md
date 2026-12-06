@@ -857,3 +857,104 @@ Plug into `acquire_scene` after resolution gate (P8-S4 hook point): for each res
 
 ### Definition of Done
 - [ ] All AC checked · CI green · DONE.md updated · BACKLOG_ACTIVE.md status updated to `done`
+
+---
+
+## [E55-S7] Animation storyboard for long scripts: split, lock the bible, continue on a cut-off
+**Epic:** E55 — Animation mode
+**Sprint:** unassigned — operator-requested 2026-12-07; it is the "chunked storyboard generation for long-form" that P-AN1 deferred, and part of the unplaced "long-form animation" line of the roadmap
+**Status:** backlog
+**Priority:** medium
+**Points:** 5
+**Depends on:** —
+**Blocks:** any Animation run over about 2 minutes of narration (long-form animation, kids' episodes)
+
+### Goal
+An Animation-mode storyboard for a script of any length comes back complete and valid: the worker plans it in parts that share one locked continuity bible, and an answer that stops early is continued, not failed.
+
+### Evidence (test run outside the repo, 2026-12-06)
+- A 6-minute kids' cartoon script (647 spoken words, dialogue with speaker tags) was sent to the an-v0.1 prompt in one call, with the same model, effort and user-message layout as `generate_animation_storyboard` (prompt text read from the worker, not copied by hand).
+- **Twice the answer stopped at word 230 of 647.** The first time the JSON was cut off and would not parse. The second time the model printed a cut-off object, wrote "the JSON above was cut short", then printed a second object that was also cut off at word 230. `_extract_json_object` fails on both, so the run fails with an `AnimationStoryboardError`. It was not the token cap: 64,000 output tokens is enough for 124 scenes (the four parts below used 78,474 output tokens in all).
+- **Run in four parts (by act) the same prompt worked cleanly:** 20 + 43 + 30 + 31 scenes, every `stop_reason` `end_turn`, every part valid JSON, full word coverage, every scene 1.1 to 4.5 s, and 0 of 123 neighbouring pairs with the same shot size and angle. Cost of the four calls on Sonnet 5.5: about $0.85.
+- Splitting by hand needed two repairs this story must make automatic: a second part re-used the id `starley` for a different person (renamed on merge), and each part wrote its own bible, so the cast held only because the recurring characters were project assets.
+
+### Mechanism
+1. **Split** the indexed word list into parts of about `ANIMATION_STORYBOARD_PART_WORDS` words (start at 150), cutting at a paragraph or section break when there is one near the target, else at a sentence end. Scripts at or under one part keep today's single call.
+2. **Part 1 writes the bible.** Parts 2..n receive it as locked entries (the project-assets block wording: use these ids, do not rewrite them) and may only add new entries; a new id that clashes with an existing one is renamed in code.
+3. **Each part sees** the whole script as reference, its own indexed words, and the last two scenes of the part before (concept and shot only), so the variety rule holds across the seam.
+4. **Valid JSON is guaranteed** by structured outputs (`output_config.format` with the scene schema) if the pinned model supports it together with adaptive thinking; otherwise the parse error is caught and handled like a cut-off.
+5. **Continue on a cut-off:** when the parsed scenes end before the part's last word, one follow-up call asks for the scenes from word N on, with the bible and the last two scenes; after one failed continuation the run fails with a clear message, as today.
+6. **Merge** in code: word indices offset, scenes renumbered, one bible, then the existing validation (`_close_word_spans`, 5 s flags) on the whole storyboard.
+
+### Acceptance Criteria
+- [ ] A pure splitter returns parts whose concatenation is the original word list; it prefers a section or paragraph break near the target, then a sentence end; never cuts mid-sentence
+- [ ] Part size, the continuation limit and the part concurrency (parts after the first may run in parallel once the bible exists) come from ENV vars documented in `ENV.md`
+- [ ] Parts 2..n cannot rewrite a bible entry from part 1; a clashing new id is renamed and the rename is applied to that part's scenes
+- [ ] A cut-off answer (coverage ends early, or the JSON does not parse) triggers one continuation from the first uncovered word; the merged storyboard covers every word exactly once
+- [ ] A shot-variety check runs in code over the merged storyboard (the check P-AN1 deferred): neighbouring scenes with the same size and angle are listed in the run log and flagged on the scene, never silently changed
+- [ ] The artifact's lineage records the number of parts, continuations and total tokens
+- [ ] Scripts at or under one part produce the same single call as today
+- [ ] Tests: splitter (section break, sentence end, round trip), locked bible and id clash, cut-off then continuation, continuation exhausted then a clear failure, merge offsets and renumbering, variety flag, single-part path unchanged
+- [ ] `docs/PROMPTS.md#animation-storyboard--an-v01` gets the part and continuation wording and a changelog entry
+
+### Open points to settle in the story
+- Is the cut-off a long-output behaviour of the model that structured outputs alone removes? Try one 600-word script with structured outputs in a single call before building the continuation path.
+- Part size: 150 words gave 30 to 43 scenes a part here; check cost and quality at 120 and 200.
+
+### Files to read
+- `cf_platform/workers/animation_storyboard_worker.py` — `build_animation_user_message`, `_close_word_spans`, `parse_animation_storyboard`, `generate_animation_storyboard`
+- `cf_platform/core/project_assets.py` — `prompt_block`, `apply_to_continuity` (the locked-entry wording to reuse)
+- `cf_platform/workers/storyboard_worker.py` — `_extract_json_object`, `_format_indexed_timestamps`
+- `docs/PROMPTS.md#animation-storyboard--an-v01`
+- `DECISIONS.md` — D108 (Animation storyboards)
+
+### Handover
+
+
+---
+
+## [E55-S8] Silent action beats: insert scenes between spoken words
+**Epic:** E55 — Animation mode
+**Sprint:** unassigned — operator-requested 2026-12-07
+**Status:** backlog
+**Priority:** medium
+**Points:** 8
+**Depends on:** —
+**Blocks:** story-led animation (cartoons with physical comedy, transitions and reveals without dialogue)
+
+### Goal
+A script can carry action without words (a fall, a reveal, a transition), and the storyboard gives each such beat its own shot with its own length, with the voiceover paused for it, instead of squeezing it onto the nearest spoken word.
+
+### Evidence (same test run, 2026-12-06)
+- The word-index contract lets a scene exist only if it owns at least one spoken word, and its length is taken from the voice timestamps. In the 6-minute cartoon, every silent moment had no shot of its own: the time machine's departure and each of the six arrivals (seven shots, about 13 s) were added by hand afterwards. Gags without words survived only by riding on a neighbouring line (a fall shown while another character speaks).
+- The Director handled meaning well where words existed: jokes landed on the right word and the stage directions, passed as the reference text, were used in its concepts. The gap is structural, not in the prompt's understanding.
+
+### Mechanism
+1. **Script format:** a line in square brackets is an action beat, e.g. `[The booth flashes and the kids land in the snow.]`. TTS never reads it; the alignment keeps its position as "after word N".
+2. **Contract:** besides `start_word` / `end_word` scenes, the model may return `insert` scenes with `after_word` and `duration_s` (1.0 to 3.0 s) and the usual visual fields. Every action beat must be covered by at least one insert or by a spoken scene whose concept shows it.
+3. **Timeline:** Python places each insert after the end of word N and shifts everything after it by `duration_s`. The voiceover gets that much silence at that point (music and SFX continue); captions and the CapCut export follow the shifted timeline.
+4. **Validation:** inserts take part in the variety check and the 1 to 5 s rule (1 to 3 s for inserts); an uncovered action beat is flagged on the storyboard.
+
+### Acceptance Criteria
+- [ ] Bracketed lines are removed from the TTS input and kept, with their position, in the script artifact; scripts without them behave as today
+- [ ] The animation prompt documents the insert scene and the coverage rule; `parse_animation_storyboard` accepts inserts and rejects an `after_word` outside the word list
+- [ ] The render timeline puts silence of `duration_s` into the voice track at each insert; total video length = voice length + the inserts; captions stay in sync after every insert
+- [ ] Studio shows an insert as a scene card marked "silent" with an editable length
+- [ ] An action beat with no insert and no scene showing it is flagged, never dropped silently
+- [ ] Tests: bracket parsing and TTS exclusion, insert parsing and bounds, timeline shift and caption offsets, coverage flag, scripts without beats unchanged
+- [ ] `docs/PROMPTS.md#animation-storyboard--an-v01` and the decision log record the new scene type (a `/decide` entry: it amends D108's word-index-only contract)
+
+### Open points to settle in the story
+- Should a stock-mode run get the same inserts later? Out of scope here; note it.
+- The script editor needs a visible way to write an action line; decide whether that is the bracket alone or a button.
+
+### Files to read
+- `cf_platform/workers/animation_storyboard_worker.py` — `_ANIMATION_SYSTEM_PROMPT` section 4, `parse_animation_storyboard`, `_close_word_spans`
+- `cf_platform/workers/voice_production.py` — where the TTS input text is built
+- `src/models.py` — `StoryboardScene`, `Storyboard`
+- `cf_platform/workers/timeline.py` — how scene durations become the render timeline
+- `cf_platform/workers/render_worker.py` — `_build_captions_with_y_override` and the voice track
+- `DECISIONS.md` — D108
+
+### Handover
+
